@@ -3,6 +3,8 @@ Polaris Lab — Code Verification Service
 Two-tier verification:
   Tier 1: Test-case runner — deterministic I/O comparison
   Tier 2: AI code review  — fallback for complex / non-I/O tasks
+
+Supports: Python, JavaScript, C++, Java
 """
 
 import asyncio
@@ -13,6 +15,7 @@ import sys
 import tempfile
 import os
 import re
+import shutil
 from dataclasses import dataclass, field, asdict
 from typing import List, Optional
 
@@ -41,13 +44,15 @@ class VerificationResult:
     feedback: str = ""
     ai_review: Optional[str] = None
     execution_time_ms: float = 0.0
+    status: str = "Accepted"  # Accepted | Wrong Answer | Time Limit Exceeded | Compilation Error | Runtime Error
 
     def to_dict(self):
         return asdict(self)
 
 
-# ── Tier 1: Test Case Runner ────────────────────────────────
+# ── Tier 1: Test Case Runners ──────────────────────────────
 
+# --- Python ---
 def _exec_python_sync(tmp_path: str, input_data: str, timeout: int) -> tuple:
     """Synchronous subprocess execution for Python."""
     try:
@@ -85,6 +90,7 @@ async def _run_python_with_input(code: str, input_data: str, timeout: int = 10) 
             pass
 
 
+# --- JavaScript ---
 def _exec_javascript_sync(tmp_path: str, input_data: str, timeout: int) -> tuple:
     """Synchronous subprocess execution for Node.js."""
     try:
@@ -122,6 +128,117 @@ async def _run_javascript_with_input(code: str, input_data: str, timeout: int = 
             pass
 
 
+# --- C++ ---
+def _exec_cpp_sync(source_path: str, input_data: str, timeout: int) -> tuple:
+    """Compile and run C++ code synchronously."""
+    exe_path = source_path.replace('.cpp', '.exe' if os.name == 'nt' else '.out')
+
+    # Compile
+    try:
+        compile_proc = subprocess.run(
+            ['g++', '-std=c++17', '-O2', '-o', exe_path, source_path],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        if compile_proc.returncode != 0:
+            return ('', f'Compilation Error:\n{compile_proc.stderr.strip()}', compile_proc.returncode, False)
+    except FileNotFoundError:
+        return ('', 'C++ compiler (g++) not found. Install MinGW/GCC.', 1, False)
+    except subprocess.TimeoutExpired:
+        return ('', 'Compilation timed out', -1, True)
+
+    # Run
+    try:
+        run_proc = subprocess.run(
+            [exe_path],
+            input=input_data if input_data else None,
+            capture_output=True, text=True, timeout=timeout,
+        )
+        return (run_proc.stdout.strip(), run_proc.stderr.strip(), run_proc.returncode, False)
+    except subprocess.TimeoutExpired:
+        return ('', 'Execution timed out', -1, True)
+    except Exception as e:
+        return ('', str(e), 1, False)
+    finally:
+        try:
+            os.unlink(exe_path)
+        except OSError:
+            pass
+
+
+async def _run_cpp_with_input(code: str, input_data: str, timeout: int = 10) -> tuple:
+    """Run C++ code: compile with g++, then execute."""
+    with tempfile.NamedTemporaryFile(
+        mode='w', suffix='.cpp', delete=False, encoding='utf-8'
+    ) as f:
+        f.write(code)
+        f.flush()
+        tmp_path = f.name
+
+    try:
+        return await asyncio.to_thread(_exec_cpp_sync, tmp_path, input_data, timeout)
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+# --- Java ---
+def _exec_java_sync(source_dir: str, source_path: str, input_data: str, timeout: int) -> tuple:
+    """Compile and run Java code synchronously."""
+    # Compile
+    try:
+        compile_proc = subprocess.run(
+            ['javac', source_path],
+            capture_output=True, text=True, timeout=timeout, cwd=source_dir,
+        )
+        if compile_proc.returncode != 0:
+            return ('', f'Compilation Error:\n{compile_proc.stderr.strip()}', compile_proc.returncode, False)
+    except FileNotFoundError:
+        return ('', 'Java compiler (javac) not found. Install JDK.', 1, False)
+    except subprocess.TimeoutExpired:
+        return ('', 'Compilation timed out', -1, True)
+
+    # Run
+    try:
+        run_proc = subprocess.run(
+            ['java', '-cp', source_dir, 'Main'],
+            input=input_data if input_data else None,
+            capture_output=True, text=True, timeout=timeout,
+        )
+        return (run_proc.stdout.strip(), run_proc.stderr.strip(), run_proc.returncode, False)
+    except subprocess.TimeoutExpired:
+        return ('', 'Execution timed out', -1, True)
+    except Exception as e:
+        return ('', str(e), 1, False)
+    finally:
+        for f_name in os.listdir(source_dir):
+            if f_name.endswith('.class'):
+                try:
+                    os.unlink(os.path.join(source_dir, f_name))
+                except OSError:
+                    pass
+
+
+async def _run_java_with_input(code: str, input_data: str, timeout: int = 10) -> tuple:
+    """Run Java code: compile with javac, then execute."""
+    tmp_dir = tempfile.mkdtemp(prefix='polaris_java_')
+    source_path = os.path.join(tmp_dir, 'Main.java')
+
+    try:
+        with open(source_path, 'w', encoding='utf-8') as f:
+            f.write(code)
+
+        return await asyncio.to_thread(_exec_java_sync, tmp_dir, source_path, input_data, timeout)
+    finally:
+        try:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        except Exception:
+            pass
+
+
+# ── Test Harness Builders ────────────────────────────────────
+
 def _build_test_harness(user_code: str, test_case: dict, language: str) -> str:
     """
     Build a test harness that invokes the user's function with dynamic test inputs
@@ -130,7 +247,6 @@ def _build_test_harness(user_code: str, test_case: dict, language: str) -> str:
     input_val = test_case.get("input", "")
 
     if language == "python":
-        # Find function definition
         func_match = re.search(r'def\s+(\w+)\s*\(', user_code)
         if func_match:
             func_name = func_match.group(1)
@@ -181,7 +297,33 @@ try {{
         else:
             return user_code
 
+    elif language == "cpp":
+        # For C++, we build a stdin-based harness
+        # The test input is passed via stdin, the user's code should read from cin
+        # and print to cout. We compare stdout directly.
+        return user_code
+
+    elif language == "java":
+        # For Java, same approach — stdin-based I/O comparison
+        return user_code
+
     return user_code
+
+
+def _get_runner(language: str):
+    """Get the appropriate runner function for a language."""
+    runners = {
+        "python": _run_python_with_input,
+        "javascript": _run_javascript_with_input,
+        "cpp": _run_cpp_with_input,
+        "java": _run_java_with_input,
+    }
+    return runners.get(language, _run_python_with_input)
+
+
+def _is_compiled_language(language: str) -> bool:
+    """Check if the language uses stdin/stdout I/O pattern (compiled langs)."""
+    return language in ("cpp", "java")
 
 
 async def verify_with_test_cases(
@@ -197,40 +339,62 @@ async def verify_with_test_cases(
     start = time.perf_counter()
 
     results = []
-    runner = _run_python_with_input if language == "python" else _run_javascript_with_input
+    runner = _get_runner(language)
+    is_compiled = _is_compiled_language(language)
 
     returned_none_count = 0
+    has_compilation_error = False
+    has_timeout = False
 
     for idx, tc in enumerate(test_cases):
         input_data = str(tc.get("input", ""))
         expected = str(tc.get("expected_output", "")).strip()
         is_hidden = bool(tc.get("is_hidden", False) or idx >= 3)
 
-        # Build harness code with isolated result extraction
-        harness_code = _build_test_harness(user_code, tc, language)
+        if is_compiled:
+            # For compiled languages (C++, Java), pass input via stdin
+            # and compare stdout directly
+            stdout, stderr, exit_code, timed_out = await runner(user_code, input_data)
 
-        # Run
-        stdout, stderr, exit_code, timed_out = await runner(harness_code, input_data)
-
-        if timed_out:
-            actual = "[TIMEOUT]"
-            passed = False
-        elif exit_code != 0 and "__POLARIS_RESULT_START__" not in stdout and "__POLARIS_ERROR_START__" not in stdout:
-            actual = stderr or "[SYNTAX / RUNTIME ERROR]"
-            passed = False
-        else:
-            # Extract result from delimiters if present
-            if "__POLARIS_RESULT_START__" in stdout:
-                actual = stdout.split("__POLARIS_RESULT_START__")[1].split("__POLARIS_RESULT_END__")[0].strip()
-            elif "__POLARIS_ERROR_START__" in stdout:
-                actual = stdout.split("__POLARIS_ERROR_START__")[1].split("__POLARIS_ERROR_END__")[0].strip()
+            if timed_out:
+                actual = "[TIMEOUT]"
+                passed = False
+                has_timeout = True
+            elif exit_code != 0:
+                if 'Compilation Error' in stderr:
+                    actual = "[COMPILATION ERROR]"
+                    has_compilation_error = True
+                else:
+                    actual = stderr or "[RUNTIME ERROR]"
+                passed = False
             else:
                 actual = stdout.strip()
+                passed = _compare_output(actual, expected)
+        else:
+            # For interpreted languages (Python, JS), use harness-based approach
+            harness_code = _build_test_harness(user_code, tc, language)
 
-            if actual == "None" and expected != "None":
-                returned_none_count += 1
+            stdout, stderr, exit_code, timed_out = await runner(harness_code, input_data)
 
-            passed = _compare_output(actual, expected)
+            if timed_out:
+                actual = "[TIMEOUT]"
+                passed = False
+                has_timeout = True
+            elif exit_code != 0 and "__POLARIS_RESULT_START__" not in stdout and "__POLARIS_ERROR_START__" not in stdout:
+                actual = stderr or "[SYNTAX / RUNTIME ERROR]"
+                passed = False
+            else:
+                if "__POLARIS_RESULT_START__" in stdout:
+                    actual = stdout.split("__POLARIS_RESULT_START__")[1].split("__POLARIS_RESULT_END__")[0].strip()
+                elif "__POLARIS_ERROR_START__" in stdout:
+                    actual = stdout.split("__POLARIS_ERROR_START__")[1].split("__POLARIS_ERROR_END__")[0].strip()
+                else:
+                    actual = stdout.strip()
+
+                if actual == "None" and expected != "None":
+                    returned_none_count += 1
+
+                passed = _compare_output(actual, expected)
 
         results.append(TestCaseResult(
             input_data=input_data if not is_hidden else "[Hidden Case]",
@@ -239,6 +403,20 @@ async def verify_with_test_cases(
             passed=passed,
             is_hidden=is_hidden,
         ))
+
+        # If compilation error, all subsequent tests will fail the same way — skip them
+        if has_compilation_error:
+            for remaining_idx in range(idx + 1, len(test_cases)):
+                rem_tc = test_cases[remaining_idx]
+                rem_hidden = bool(rem_tc.get("is_hidden", False) or remaining_idx >= 3)
+                results.append(TestCaseResult(
+                    input_data="[Hidden Case]" if rem_hidden else str(rem_tc.get("input", "")),
+                    expected="[Hidden Case]" if rem_hidden else str(rem_tc.get("expected_output", "")),
+                    actual="[COMPILATION ERROR]",
+                    passed=False,
+                    is_hidden=rem_hidden,
+                ))
+            break
 
     elapsed = (time.perf_counter() - start) * 1000
     total = len(results)
@@ -253,18 +431,30 @@ async def verify_with_test_cases(
 
     all_passed = passed_count == total
 
+    # Determine status (LeetCode-style)
+    if all_passed:
+        status = "Accepted"
+    elif has_compilation_error:
+        status = "Compilation Error"
+    elif has_timeout:
+        status = "Time Limit Exceeded"
+    elif any(r.actual.startswith("[") and "ERROR" in r.actual for r in results if not r.passed):
+        status = "Runtime Error"
+    else:
+        status = "Wrong Answer"
+
     feedback_parts = []
     if all_passed:
         feedback_parts.append(f"✅ All {total} test cases passed successfully! (3 Sample Cases + 2 Hidden Cases)")
     else:
-        feedback_parts.append(f"❌ {total - passed_count}/{total} test cases failed.")
+        feedback_parts.append(f"❌ {total - passed_count}/{total} test cases failed. Status: {status}")
         for i, r in enumerate(results):
-            status = "✓ Passed" if r.passed else "✗ Failed"
+            status_str = "✓ Passed" if r.passed else "✗ Failed"
             if r.is_hidden:
-                feedback_parts.append(f"  Test {i+1} [Hidden Case]: {status}")
+                feedback_parts.append(f"  Test {i+1} [Hidden Case]: {status_str}")
             else:
                 feedback_parts.append(
-                    f"  Test {i+1} [{status}]: Input ({r.input_data}) → Expected: {r.expected} | Got: {r.actual}"
+                    f"  Test {i+1} [{status_str}]: Input ({r.input_data}) → Expected: {r.expected} | Got: {r.actual}"
                 )
 
         if returned_none_count > 0:
@@ -281,6 +471,7 @@ async def verify_with_test_cases(
         score=score,
         feedback="\n".join(feedback_parts),
         execution_time_ms=round(elapsed, 2),
+        status=status,
     )
 
 
@@ -414,4 +605,5 @@ async def verify_code(
             score=ai_result.get("score", 0),
             feedback=ai_result.get("feedback", ""),
             ai_review="\n".join(ai_result.get("improvements", [])),
+            status="Accepted" if ai_result.get("score", 0) >= 70 else "Wrong Answer",
         )

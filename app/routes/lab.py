@@ -63,6 +63,7 @@ class VerificationResponse(BaseModel):
     feedback: str
     ai_review: Optional[str] = None
     execution_time_ms: float
+    status: str = "Accepted"  # Accepted | Wrong Answer | Time Limit Exceeded | Compilation Error | Runtime Error
 
 
 class CodingTaskResponse(BaseModel):
@@ -276,6 +277,7 @@ async def submit_code(
             feedback=vr.feedback,
             ai_review=vr.ai_review,
             execution_time_ms=vr.execution_time_ms,
+            status=getattr(vr, 'status', 'Accepted'),
         )
     except HTTPException:
         raise
@@ -322,7 +324,20 @@ async def get_supported_languages(user=Depends(get_current_user)):
                 "mode": "server",
                 "description": "Executed on the server in a sandboxed subprocess",
                 "file_extension": ".py",
-                "default_code": 'print("Hello, Polaris!")\n\n# Write your Python code here\nfor i in range(5):\n    print(f"  Step {i+1}")\n',
+            },
+            {
+                "id": "cpp",
+                "name": "C++ 17",
+                "mode": "server",
+                "description": "Compiled with g++ -std=c++17 and executed on the server",
+                "file_extension": ".cpp",
+            },
+            {
+                "id": "java",
+                "name": "Java",
+                "mode": "server",
+                "description": "Compiled with javac and executed on the server",
+                "file_extension": ".java",
             },
             {
                 "id": "javascript",
@@ -330,7 +345,6 @@ async def get_supported_languages(user=Depends(get_current_user)):
                 "mode": "browser",
                 "description": "Executed directly in the browser (no server needed)",
                 "file_extension": ".js",
-                "default_code": 'console.log("Hello, Polaris!");\n\n// Write your JavaScript code here\nfor (let i = 0; i < 5; i++) {\n  console.log(`  Step ${i + 1}`);\n}\n',
             },
             {
                 "id": "html",
@@ -338,7 +352,6 @@ async def get_supported_languages(user=Depends(get_current_user)):
                 "mode": "preview",
                 "description": "Live preview rendered in an embedded iframe",
                 "file_extension": ".html",
-                "default_code": '<!DOCTYPE html>\n<html>\n<head>\n  <style>\n    body { background: #000; color: #fff; font-family: sans-serif; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }\n    h1 { font-size: 2rem; letter-spacing: 0.3em; text-transform: uppercase; }\n  </style>\n</head>\n<body>\n  <h1>Polaris Lab</h1>\n</body>\n</html>\n',
             },
         ]
     }
