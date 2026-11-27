@@ -95,7 +95,7 @@ def compute_daily_summary(
 
         if l.category == "productive":
             # Engagement penalty: idle reading on web gets 50% productive weight
-            if not l.domain.startswith("desktop://") and l.scroll_depth == 0 and l.tab_switches == 0:
+            if not l.domain.startswith(("desktop://", "mobile://")) and l.scroll_depth == 0 and l.tab_switches == 0:
                 productive_seconds += int(l.duration_seconds * 0.5)
             else:
                 productive_seconds += l.duration_seconds

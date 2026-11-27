@@ -109,13 +109,16 @@ def ingest_tracking_log(
     page_title = getattr(log_data, 'page_title', None)
     yt_cls = getattr(log_data, 'yt_classification', None)
 
-    # ── Desktop Activity (sent by the desktop_tracker Python agent) ──────────
-    # Domain format: "desktop://Visual Studio Code"
-    # The tracker pre-classifies via yt_classification, so we skip
-    # URL sanitisation and domain-based category lookup entirely.
-    if log_data.domain.startswith("desktop://"):
+    # ── Desktop & Mobile Activity (desktop_tracker / Polaris mobile app) ──
+    # Domain formats: "desktop://Visual Studio Code" or "mobile://Instagram"
+    # The client may pre-classify via yt_classification; user/global overrides
+    # still apply when yt_classification is absent or omitted.
+    if log_data.domain.startswith(("desktop://", "mobile://")):
         domain = log_data.domain
-        category = yt_cls if yt_cls in ('productive', 'neutral', 'distracting') else 'neutral'
+        if yt_cls in ('productive', 'neutral', 'distracting'):
+            category = yt_cls
+        else:
+            category = resolve_category(domain, db, user_id)
     else:
         # ── Web Activity (sent by the Chrome extension) ───────────────────────
         domain = sanitize_url(f"https://{log_data.domain}")
@@ -285,11 +288,11 @@ def get_domain_breakdown(
             "visit_count": r.visit_count,
         }
 
-        # Get recent page titles for this domain (YouTube videos OR desktop windows)
+        # Get recent page titles for this domain (YouTube videos, desktop windows, or mobile packages)
         is_youtube = r.domain in ('youtube.com', 'youtu.be')
-        is_desktop = r.domain.startswith('desktop://')
+        is_native_app = r.domain.startswith(('desktop://', 'mobile://'))
 
-        if is_youtube or is_desktop:
+        if is_youtube or is_native_app:
             title_key = "videos" if is_youtube else "windows"
             title_query = db.query(
                 TrackingLog.page_title,
