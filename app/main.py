@@ -170,13 +170,17 @@ app.add_middleware(
         "http://localhost:3000",
         "http://127.0.0.1:3000",
         "https://polaristracker.netlify.app",
-        # Mobile app on LAN (Expo Go on phone)
-        "http://10.254.242.105:8081",
-        "http://10.254.242.185:8081",
-        "http://10.254.242.105:19000",
-        "http://10.254.242.185:19000",
     ],
-    allow_origin_regex=r"https?://(.*\.)?(youtube\.com|netlify\.app)|chrome-extension://.*|https?://localhost:.*|https?://127\.0\.0\.1:.*|https?://10\.254\.242\.\d+:.*|exp://.*",
+    allow_origin_regex=(
+        r"https?://(.*\.)?(youtube\.com|netlify\.app|ngrok-free\.app|ngrok\.io|trycloudflare\.com)|"
+        r"chrome-extension://.*|"
+        r"https?://localhost(:\d+)?|"
+        r"https?://127\.0\.0\.1(:\d+)?|"
+        r"https?://10\.\d{1,3}\.\d{1,3}\.\d{1,3}(:\d+)?|"
+        r"https?://192\.168\.\d{1,3}\.\d{1,3}(:\d+)?|"
+        r"https?://172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}(:\d+)?|"
+        r"exp://.*"
+    ),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
