@@ -5,7 +5,7 @@ from sqlalchemy import func
 
 from app.models.models import (
     SkillNode, SkillSubtopic, Achievement, UserAchievement, DailyQuest,
-    TrackingLog, ChapterProgress, User, StudyPlan
+    TrackingLog, DailySummary, ChapterProgress, User, StudyPlan
 )
 
 # Hardcoded achievements config
@@ -323,10 +323,10 @@ def get_user_badges(db: Session, user_id: str) -> List[Dict[str, Any]]:
     return result
 
 def generate_daily_quests(db: Session, user_id: str) -> List[Dict[str, Any]]:
-    """Generate 3 daily quests if they don't exist for today."""
+    """Generate 3 daily quests if they don't exist for today and sync today's progress."""
     today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     quests = db.query(DailyQuest).filter(DailyQuest.user_id == user_id, DailyQuest.date == today).all()
-    
+
     if not quests:
         q1 = DailyQuest(user_id=user_id, date=today, quest_type="productive_time", title="Log 2h of Productive Time", target_value=7200, xp_reward=30)
         q2 = DailyQuest(user_id=user_id, date=today, quest_type="limit_distraction", title="Keep Distractions Under 30m", target_value=1800, current_value=0, xp_reward=20)
@@ -334,12 +334,87 @@ def generate_daily_quests(db: Session, user_id: str) -> List[Dict[str, Any]]:
         db.add_all([q1, q2, q3])
         db.commit()
         quests = [q1, q2, q3]
-        
+
+    summary = db.query(DailySummary).filter(
+        DailySummary.user_id == user_id,
+        DailySummary.date == today,
+    ).first()
+    prod_secs = int(summary.productive_seconds or 0) if summary else 0
+    dist_secs = int(summary.distracting_seconds or 0) if summary else 0
+
+    chapters_today = db.query(ChapterProgress).filter(
+        ChapterProgress.user_id == user_id,
+        ChapterProgress.is_completed == True,
+        ChapterProgress.completed_at.isnot(None),
+        ChapterProgress.completed_at >= today,
+    ).count()
+
+    changed = False
+    for q in quests:
+        if q.quest_type == "productive_time":
+            new_val = prod_secs
+            new_done = prod_secs >= (q.target_value or 7200)
+        elif q.quest_type == "limit_distraction":
+            new_val = dist_secs
+            new_done = prod_secs > 0 and dist_secs <= (q.target_value or 1800)
+        elif q.quest_type == "watch_chapters":
+            new_val = chapters_today
+            new_done = chapters_today >= (q.target_value or 2)
+        else:
+            continue
+
+        if q.current_value != new_val or q.is_completed != new_done:
+            q.current_value = new_val
+            q.is_completed = new_done
+            changed = True
+
+    if changed:
+        db.commit()
+
     return [{
         "id": q.id,
+        "quest_type": q.quest_type,
         "title": q.title,
         "target_value": q.target_value,
         "current_value": q.current_value,
         "is_completed": q.is_completed,
-        "xp_reward": q.xp_reward
+        "xp_reward": q.xp_reward,
     } for q in quests]
+
+
+def get_user_gamification_profile(db: Session, user_id: str) -> Dict[str, Any]:
+    """Compute XP, level, progress, and unlocked badges/quests for Mobile & Desktop."""
+    total_prod_secs = db.query(func.coalesce(func.sum(DailySummary.productive_seconds), 0)).filter(
+        DailySummary.user_id == user_id
+    ).scalar() or 0
+
+    completed_chapters = db.query(ChapterProgress).filter(
+        ChapterProgress.user_id == user_id,
+        ChapterProgress.is_completed == True,
+    ).count()
+
+    completed_quests_xp = db.query(func.coalesce(func.sum(DailyQuest.xp_reward), 0)).filter(
+        DailyQuest.user_id == user_id,
+        DailyQuest.is_completed == True,
+    ).scalar() or 0
+
+    unlocked_badges = db.query(Achievement).join(
+        UserAchievement, UserAchievement.achievement_id == Achievement.id
+    ).filter(UserAchievement.user_id == user_id).all()
+    badge_xp = sum(a.xp_reward or 0 for a in unlocked_badges)
+
+    total_xp = int(total_prod_secs // 60) + (completed_chapters * 40) + int(completed_quests_xp) + int(badge_xp)
+    xp_per_level = 250
+    level = max(1, (total_xp // xp_per_level) + 1)
+    xp_into_level = total_xp % xp_per_level
+    xp_to_next = xp_per_level - xp_into_level
+    level_progress_pct = round((xp_into_level / xp_per_level) * 100, 1)
+
+    return {
+        "total_xp": total_xp,
+        "level": level,
+        "xp_to_next_level": xp_to_next,
+        "level_progress_pct": level_progress_pct,
+        "unlocked_badges_count": len(unlocked_badges),
+        "completed_chapters_count": completed_chapters,
+    }
